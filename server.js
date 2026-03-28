@@ -47,7 +47,8 @@ app.post('/upload', upload.single('file'), (req, res) => {
 
 // Socket.io for Real-time Chat
 const users = new Map();
-const voiceUsers = new Set();
+const voiceUsers = new Map(); // peerId -> { username, isSpeaking }
+const socketToPeer = new Map(); // socket.id -> peerId
 
 io.on('connection', (socket) => {
   console.log('A user connected:', socket.id);
@@ -72,21 +73,72 @@ io.on('connection', (socket) => {
     });
   });
 
-  socket.on('voiceJoin', (peerId) => {
-    voiceUsers.add(peerId);
+  // --- WebRTC MESH VOICE SIGNALING ---
+  socket.on('join-voice-room', ({ peerId, username }) => {
     socket.peerId = peerId;
-    // Notify others
-    socket.broadcast.emit('voiceUserJoined', peerId);
-    // Notify the joiner about existing voice users
-    socket.emit('existingVoiceUsers', Array.from(voiceUsers).filter(id => id !== peerId));
+    socketToPeer.set(socket.id, peerId);
+    voiceUsers.set(peerId, { username, isSpeaking: false });
+
+    console.log(`User ${username} (${peerId}) joined voice room.`);
+
+    // 1. Tell the newcomer who is already in the room
+    const existingUsers = Array.from(voiceUsers.entries())
+      .filter(([id]) => id !== peerId)
+      .map(([id, data]) => ({ peerId: id, ...data }));
+    
+    socket.emit('voice:user-list', Array.from(voiceUsers.values())); // Send full list to joiner
+    
+    // 2. Broadcast to everyone else that a new user connected
+    socket.broadcast.emit('user-connected-voice', { peerId, username });
+    
+    // 3. Update the global voice user list for everyone
+    io.emit('voice:user-list', Array.from(voiceUsers.entries()).map(([pid, data]) => ({
+      peerId: pid,
+      ...data
+    })));
+  });
+
+  socket.on('leave-voice-room', () => {
+    const peerId = socket.peerId;
+    if (peerId) {
+      voiceUsers.delete(peerId);
+      socketToPeer.delete(socket.id);
+      console.log(`User ${peerId} left voice room.`);
+      
+      // Notify others to close the peer connection
+      socket.broadcast.emit('user-disconnected-voice', peerId);
+      
+      // Update the list for remaining users
+      io.emit('voice:user-list', Array.from(voiceUsers.entries()).map(([pid, data]) => ({
+        peerId: pid,
+        ...data
+      })));
+    }
+  });
+
+  socket.on('voice:speaking', (isSpeaking) => {
+    const peerId = socket.peerId;
+    if (peerId && voiceUsers.has(peerId)) {
+      voiceUsers.get(peerId).isSpeaking = isSpeaking;
+      socket.broadcast.emit('voice:user-speaking', { peerId, isSpeaking });
+    }
   });
 
   socket.on('disconnect', () => {
     const username = users.get(socket.id);
+    const peerId = socketToPeer.get(socket.id);
+    
     if (username) {
       users.delete(socket.id);
-      if (socket.peerId) {
-        voiceUsers.delete(socket.peerId);
+      if (peerId) {
+        voiceUsers.delete(peerId);
+        socketToPeer.delete(socket.id);
+        socket.broadcast.emit('user-disconnected-voice', peerId);
+        
+        io.emit('voice:user-list', Array.from(voiceUsers.entries()).map(([pid, data]) => ({
+          peerId: pid,
+          ...data
+        })));
       }
       io.emit('message', {
         user: 'System',
